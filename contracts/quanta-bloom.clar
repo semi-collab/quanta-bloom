@@ -96,3 +96,118 @@
     last-action-height: uint
   }
 )
+
+;; Validation Helpers
+(define-private (validate-pool-id (pool-id uint))
+  (< pool-id MAX-POOL-ID)
+)
+
+(define-private (validate-type-id (type-id uint))
+  (< type-id MAX-TYPE-ID)
+)
+
+(define-private (validate-strategy-param (param uint))
+  (< param MAX-STRATEGY-PARAM)
+)
+
+(define-private (validate-strategy-params (params (list 10 uint)))
+  (fold and-helper (map validate-strategy-param params) true)
+)
+
+;; Helper function for folding boolean AND operations
+(define-private (and-helper (a bool) (b bool))
+  (and a b)
+)
+
+(define-private (validate-name (name (string-ascii 64)))
+  (<= (len name) MAX-NAME-LENGTH)
+)
+
+;; Governance & Admin
+(define-public (set-contract-owner (new-owner principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (not (is-eq new-owner tx-sender)) ERR-INVALID-PARAMETER)
+    (var-set contract-owner new-owner)
+    (ok true)
+  )
+)
+
+(define-public (set-protocol-fee (new-fee uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (<= new-fee u1000) ERR-INVALID-PARAMETER) ;; Max 10%
+    (var-set protocol-fee-rate new-fee)
+    (ok true)
+  )
+)
+
+(define-public (toggle-emergency-shutdown)
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set emergency-shutdown (not (var-get emergency-shutdown)))
+    (ok true)
+  )
+)
+
+;; Pool Lifecycle
+(define-public (create-pool-type 
+  (type-id uint) 
+  (name (string-ascii 64))
+  (risk-level uint)
+  (min-lock uint)
+  (max-lock uint)
+  (base-apy uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (validate-type-id type-id) ERR-INVALID-PARAMETER)
+    (asserts! (validate-name name) ERR-INVALID-PARAMETER)
+    (asserts! (<= risk-level u10) ERR-INVALID-PARAMETER)
+    (asserts! (< min-lock max-lock) ERR-INVALID-PARAMETER)
+    (asserts! (<= max-lock MAX-LOCK-BLOCKS) ERR-INVALID-PARAMETER)
+    (asserts! (<= base-apy u10000) ERR-INVALID-PARAMETER)
+    
+    (map-set pool-types
+      { type-id: type-id }
+      {
+        name: name,
+        risk-level: risk-level,
+        min-lock-period: min-lock,
+        max-lock-period: max-lock,
+        base-apy: base-apy,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (create-pool 
+  (pool-id uint) 
+  (type-id uint)
+  (strategy-params (list 10 uint)))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (validate-pool-id pool-id) ERR-INVALID-PARAMETER)
+    (asserts! (validate-type-id type-id) ERR-INVALID-PARAMETER)
+    (asserts! (validate-strategy-params strategy-params) ERR-INVALID-PARAMETER)
+    (asserts! (is-some (map-get? pool-types { type-id: type-id })) ERR-INVALID-PARAMETER)
+    
+    (let ((pool-type (unwrap! (map-get? pool-types { type-id: type-id }) ERR-INVALID-PARAMETER)))
+      (map-set pools
+        { pool-id: pool-id }
+        {
+          type-id: type-id,
+          current-apy: (get base-apy pool-type),
+          total-staked: u0,
+          staker-count: u0,
+          is-active: true,
+          last-update-height: stacks-block-height,
+          total-rewards-distributed: u0,
+          strategy-params: strategy-params
+        }
+      )
+      (ok true)
+    )
+  )
+)
