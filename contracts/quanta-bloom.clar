@@ -486,3 +486,73 @@
     )
   )
 )
+
+(define-read-only (get-historical-metrics (pool-id uint) (height uint))
+  (ok (unwrap! 
+    (map-get? historical-metrics { pool-id: pool-id, height: height })
+    ERR-POOL-NOT-FOUND))
+)
+
+;; Performance & Risk Views
+(define-read-only (analyze-user-performance (user principal) (pool-id uint))
+  (let (
+    (position (unwrap! (map-get? user-positions { user: user, pool-id: pool-id }) ERR-NO-POSITION))
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    (blocks-staked (- stacks-block-height (get stake-height position)))
+  )
+    (ok {
+      staked-amount: (get staked-amount position),
+      time-in-pool: blocks-staked,
+      effective-apy: (/ (* (get current-apy pool) (get boost-multiplier position)) u100),
+      lock-remaining: (if (> (get lock-until position) stacks-block-height)
+        (- (get lock-until position) stacks-block-height)
+        u0),
+      compound-enabled: (get compound-rewards position)
+    })
+  )
+)
+
+(define-read-only (check-pool-health (pool-id uint))
+  (let (
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    (utilization-rate (/ (* (get total-staked pool) u10000) (var-get max-pool-size)))
+  )
+    (ok {
+      is-active: (get is-active pool),
+      utilization-rate: utilization-rate,
+      needs-rebalance: (> (- stacks-block-height (get last-update-height pool)) u1440),
+      total-stakers: (get staker-count pool),
+      health-status: (if (> utilization-rate u9500)
+        "critical"
+        (if (> utilization-rate u8000)
+          "warning"
+          "healthy"))
+    })
+  )
+)
+
+;; Math Utility
+(define-private (get-absolute-value (n int))
+  (if (< n 0)
+    (* n -1)
+    n)
+)
+
+;; Risk Assessment
+(define-read-only (assess-pool-risk (pool-id uint))
+  (let (
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    (pool-type (unwrap! (map-get? pool-types { type-id: (get type-id pool) }) ERR-POOL-NOT-FOUND))
+    (current-apy (get current-apy pool))
+    (base-apy (get base-apy pool-type))
+  )
+    (ok {
+      base-risk: (get risk-level pool-type),
+      utilization-risk: (/ (* (get total-staked pool) u100) (var-get max-pool-size)),
+      apy-volatility: (if (> current-apy base-apy)
+                        (- current-apy base-apy)
+                        (- base-apy current-apy)),
+      recommended-lock-period: (get min-lock-period pool-type)
+    })
+  )
+)
