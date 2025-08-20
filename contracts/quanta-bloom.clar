@@ -304,3 +304,107 @@
     )
   )
 )
+
+(define-public (claim-rewards (pool-id uint))
+  (let (
+    (position (unwrap! (map-get? user-positions { user: tx-sender, pool-id: pool-id }) ERR-NO-POSITION))
+    (rewards (unwrap! (calculate-rewards tx-sender pool-id) ERR-NO-REWARDS))
+  )
+    (asserts! (not (var-get emergency-shutdown)) ERR-EMERGENCY-SHUTDOWN)
+    (asserts! (> rewards u0) ERR-NO-REWARDS)
+    
+    (let (
+      (fee (/ (* rewards (var-get protocol-fee-rate)) u10000))
+      (net-rewards (- rewards fee))
+    )
+      ;; Distribute rewards (protocol retains fee)
+      (try! (as-contract (stx-transfer? net-rewards tx-sender tx-sender)))
+      (var-set total-protocol-fees (+ (var-get total-protocol-fees) fee))
+      
+      ;; Reset accrual window
+      (map-set user-positions
+        { user: tx-sender, pool-id: pool-id }
+        (merge position {
+          pending-rewards: u0,
+          last-claim-height: stacks-block-height
+        })
+      )
+      
+      ;; Pool reward accounting
+      (map-set pools
+        { pool-id: pool-id }
+        (merge (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND)
+          { total-rewards-distributed: (+ (get total-rewards-distributed (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND)) rewards) }
+        )
+      )
+      
+      (ok rewards)
+    )
+  )
+)
+
+;; Rebalancing & Unstaking
+(define-private (rebalance-pool (pool-id uint))
+  (let (
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    (pool-type (unwrap! (map-get? pool-types { type-id: (get type-id pool) }) ERR-POOL-NOT-FOUND))
+    (utilization-rate (/ (* (get total-staked pool) u10000) (var-get max-pool-size)))
+  )
+    (let (
+      (new-apy (if (> utilization-rate u8000)
+        (- (get base-apy pool-type) (/ (get base-apy pool-type) u4))  ;; dampen
+        (+ (get base-apy pool-type) (/ (get base-apy pool-type) u4)))) ;; stimulate
+    )
+      (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+          current-apy: new-apy,
+          last-update-height: stacks-block-height
+        })
+      )
+      (var-set last-rebalance-height stacks-block-height)
+      (ok true)
+    )
+  )
+)
+
+(define-public (unstake (pool-id uint) (amount uint))
+  (let (
+    (position (unwrap! (map-get? user-positions { user: tx-sender, pool-id: pool-id }) ERR-NO-POSITION))
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+  )
+    (asserts! (<= amount (get staked-amount position)) ERR-INSUFFICIENT-BALANCE)
+    (asserts! (>= stacks-block-height (get lock-until position)) ERR-STILL-LOCKED)
+    
+    (let (
+      (penalty (if (< (- stacks-block-height (get stake-height position)) u52560)
+        (/ amount u20) ;; 5% within first year
+        u0))
+      (withdrawal-amount (- amount penalty))
+    )
+      ;; Return funds
+      (try! (as-contract (stx-transfer? withdrawal-amount tx-sender tx-sender)))
+      
+      ;; Update position
+      (map-set user-positions
+        { user: tx-sender, pool-id: pool-id }
+        (merge position {
+          staked-amount: (- (get staked-amount position) amount)
+        })
+      )
+      
+      ;; Update pool
+      (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+          total-staked: (- (get total-staked pool) amount)
+        })
+      )
+      
+      ;; TVL
+      (var-set total-tvl (- (var-get total-tvl) amount))
+      
+      (ok withdrawal-amount)
+    )
+  )
+)
