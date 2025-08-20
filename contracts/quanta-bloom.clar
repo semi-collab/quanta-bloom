@@ -211,3 +211,96 @@
     )
   )
 )
+
+;; Staking & Rewards
+(define-public (stake (pool-id uint) (amount uint) (lock-blocks uint))
+  (begin
+    (asserts! (validate-pool-id pool-id) ERR-INVALID-PARAMETER)
+    (asserts! (<= lock-blocks MAX-LOCK-BLOCKS) ERR-INVALID-PARAMETER)
+    
+    (let (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+      (pool-type (unwrap! (map-get? pool-types { type-id: (get type-id pool) }) ERR-POOL-NOT-FOUND))
+      (current-position (default-to 
+        {
+          staked-amount: u0,
+          pending-rewards: u0,
+          stake-height: stacks-block-height,
+          lock-until: u0,
+          last-claim-height: stacks-block-height,
+          boost-multiplier: u100,
+          compound-rewards: false
+        }
+        (map-get? user-positions { user: tx-sender, pool-id: pool-id })))
+    )
+      (asserts! (not (var-get emergency-shutdown)) ERR-EMERGENCY-SHUTDOWN)
+      (asserts! (get is-active pool) ERR-POOL-INACTIVE)
+      (asserts! (>= amount (var-get min-stake-amount)) ERR-INVALID-AMOUNT)
+      (asserts! (<= (+ (get total-staked pool) amount) (var-get max-pool-size)) ERR-POOL-FULL)
+      (asserts! 
+        (and 
+          (>= lock-blocks (get min-lock-period pool-type))
+          (<= lock-blocks (get max-lock-period pool-type))
+        )
+        ERR-LOCK-PERIOD-INVALID
+      )
+      
+      ;; Transfer STX to contract
+      (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+      
+      ;; Compute lock-based boost
+      (let (
+        (boost-multiplier (+ u100 (/ (* lock-blocks u100) (get max-lock-period pool-type))))
+      )
+        ;; Update position
+        (map-set user-positions
+          { user: tx-sender, pool-id: pool-id }
+          {
+            staked-amount: (+ (get staked-amount current-position) amount),
+            pending-rewards: (get pending-rewards current-position),
+            stake-height: stacks-block-height,
+            lock-until: (+ stacks-block-height lock-blocks),
+            last-claim-height: stacks-block-height,
+            boost-multiplier: boost-multiplier,
+            compound-rewards: (get compound-rewards current-position)
+          }
+        )
+        
+        ;; Update pool
+        (map-set pools
+          { pool-id: pool-id }
+          (merge pool {
+            total-staked: (+ (get total-staked pool) amount),
+            staker-count: (if (is-eq (get staked-amount current-position) u0)
+              (+ (get staker-count pool) u1)
+              (get staker-count pool))
+          })
+        )
+        
+        ;; Global TVL
+        (var-set total-tvl (+ (var-get total-tvl) amount))
+        
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-read-only (calculate-rewards (user principal) (pool-id uint))
+  (let (
+    (position (unwrap! (map-get? user-positions { user: user, pool-id: pool-id }) ERR-NO-POSITION))
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    (blocks-staked (- stacks-block-height (get last-claim-height position)))
+    (base-amount (get staked-amount position))
+  )
+    (let (
+      (base-rewards (* (* base-amount (get current-apy pool)) blocks-staked))
+      (boosted-rewards (* base-rewards (get boost-multiplier position)))
+      (compounded-rewards (if (get compound-rewards position)
+        (+ boosted-rewards (* boosted-rewards (/ blocks-staked u52560)))
+        boosted-rewards))
+    )
+      (ok (/ compounded-rewards u10000))
+    )
+  )
+)
