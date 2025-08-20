@@ -408,3 +408,81 @@
     )
   )
 )
+
+;; Read-Only Analytics
+(define-read-only (get-pool-info (pool-id uint))
+  (ok (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+)
+
+(define-read-only (get-pool-type-info (type-id uint))
+  (ok (unwrap! (map-get? pool-types { type-id: type-id }) ERR-POOL-NOT-FOUND))
+)
+
+(define-read-only (get-user-position (user principal) (pool-id uint))
+  (ok (unwrap! (map-get? user-positions { user: user, pool-id: pool-id }) ERR-NO-POSITION))
+)
+
+(define-read-only (get-user-stats (user principal))
+  (ok (default-to
+    {
+      total-staked: u0,
+      total-claimed-rewards: u0,
+      pools-participated: u0,
+      first-stake-height: u0,
+      last-action-height: u0
+    }
+    (map-get? user-stats { user: user })))
+)
+
+(define-read-only (get-protocol-stats)
+  (ok {
+    total-tvl: (var-get total-tvl),
+    total-protocol-fees: (var-get total-protocol-fees),
+    total-unique-stakers: (var-get total-unique-stakers),
+    last-rebalance-height: (var-get last-rebalance-height),
+    emergency-shutdown: (var-get emergency-shutdown),
+    protocol-fee-rate: (var-get protocol-fee-rate)
+  })
+)
+
+(define-read-only (calculate-effective-apy (user principal) (pool-id uint))
+  (let (
+    (position (unwrap! (map-get? user-positions { user: user, pool-id: pool-id }) ERR-NO-POSITION))
+    (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+  )
+    (ok (/ (* (get current-apy pool) (get boost-multiplier position)) u100))
+  )
+)
+
+;; Historical Metrics
+(define-map historical-metrics
+  { pool-id: uint, height: uint }
+  {
+    tvl: uint,
+    apy: uint,
+    staker-count: uint,
+    rewards-distributed: uint
+  }
+)
+
+(define-public (record-metrics (pool-id uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (validate-pool-id pool-id) ERR-INVALID-PARAMETER)
+    
+    (let (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    )
+      (map-set historical-metrics
+        { pool-id: pool-id, height: stacks-block-height }
+        {
+          tvl: (get total-staked pool),
+          apy: (get current-apy pool),
+          staker-count: (get staker-count pool),
+          rewards-distributed: (get total-rewards-distributed pool)
+        }
+      )
+      (ok true)
+    )
+  )
+)
